@@ -54,6 +54,13 @@ not one format for every table.
    that table. Each table still encodes as an ordinary single-table view
    (INV-2).
 
+8. **Crossing parents with values.** fk `{"each": true, "times": n}` gives n
+   consecutive child rows per parent, and `choice` `{"cycle": true}` walks its
+   values in row order. Together: every employee crossed with every payday,
+   with no duplicate paycheck that a player would rightly flag as fraud. Both
+   draw no entropy. Don't put plants in such a table: a plant takes a row
+   slot and shifts the alignment.
+
 The UI has no editor for plants, flags or per-table formats yet. Per ADR-0020
 it carries them as loaded, by table name, so they survive a trip through the
 page; the round-trip browser test covers the new preset.

@@ -303,3 +303,20 @@ def test_each_table_can_arrive_in_its_own_format(tmp_path):
     assert json.loads(first)["emp_id"]
     assert (tmp_path / "employees.csv").read_text().startswith("emp_id,hired")
     assert encode_tables(spec) == encode_tables(spec), "still byte-for-byte"
+
+
+# ── crossing every parent with every value ───────────────────────────
+
+def test_fk_each_times_and_choice_cycle_cross_parents_with_values():
+    """Twelve paychecks per employee, one per payday, no duplicates."""
+    tables = generate_tables(load_spec({
+        "name": "emp", "seed": 1, "rows": 5, "output": {"format": "csv"},
+        "columns": [{"name": "id", "generator": "row_id"}],
+        "tables": [{"name": "pay", "rows": 15, "columns": [
+            {"name": "id", "generator": "fk", "params": {"table": "emp", "column": "id", "each": True, "times": 3}},
+            {"name": "day", "generator": "choice", "params": {"values": ["a", "b", "c"], "cycle": True}},
+        ]}],
+    }))
+    pairs = [(r["id"], r["day"]) for r in tables["pay"]]
+    assert len(set(pairs)) == 15
+    assert pairs[:4] == [(1, "a"), (1, "b"), (1, "c"), (2, "a")]

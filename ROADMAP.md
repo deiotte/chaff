@@ -648,7 +648,8 @@ Tracking epic: #92. Redaction test documents are out of scope; they live in
       name what they prove (and decoys); generation writes
       `<name>-answer-key.json` beside the data. `date_offset` (real-calendar
       "N days/hours after") and `timestamp_hours` (hour/weekday-weighted) tell
-      the story; `TableSpec.output` lets each table arrive in its own format.
+      the story; `TableSpec.output` lets each table arrive in its own format;
+      fk `each`+`times` with `choice` `cycle` cross parents with values.
       Example: `examples/planted_findings.json`. First user: the Operation
       Quiet Desk exercise (its own repo).
 - [ ] **UI editors for plants and flags.** Carried, not editable, today.

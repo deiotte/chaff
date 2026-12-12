@@ -269,7 +269,9 @@ def fk(ctx: GenContext, p: dict) -> Any:
     No qualifying parent → None (e.g. no magistrate in that court).
 
     {"each": true} instead walks the parent in order, one child row per
-    parent row (ADR-0044) — for answer keys that must line up 1:1.
+    parent row (ADR-0044) — for answer keys that must line up 1:1. Add
+    {"times": n} for n consecutive child rows per parent (ADR-0050): twelve
+    paychecks per employee, set the table's rows to parents × n.
 
     The chosen parent row is kept in ctx.cache under this column's name, so
     `parent` columns can copy its other cells. Reading it costs no entropy.
@@ -286,7 +288,8 @@ def fk(ctx: GenContext, p: dict) -> Any:
         # One child per parent, in order (ADR-0044): row i points at parent
         # row i, so an answer-key table lines up 1:1 with the rows it scores.
         # No rng draw; rows past the parent's count get None.
-        chosen = parent[ctx.row_index] if ctx.row_index < len(parent) else None
+        k = ctx.row_index // max(int(p.get("times", 1)), 1)
+        chosen = parent[k] if k < len(parent) else None
         if ctx.cache is not None and ctx.column is not None:
             ctx.cache[ctx.column] = chosen
         return None if chosen is None else chosen[column]
@@ -471,7 +474,13 @@ def money(ctx: GenContext, p: dict) -> float:
 @generator("choice", example={"values": ["Open", "Pending", "Closed"]})
 def choice(ctx: GenContext, p: dict) -> Any:
     """Uniform pick from `values` (required, non-empty). params example:
-    {"values": ["Open", "Pending", "Closed"]}."""
+    {"values": ["Open", "Pending", "Closed"]}.
+
+    {"cycle": true} walks the values in order instead (row i gets
+    values[i % len]) and draws nothing — with an fk `each` + `times`, that is
+    every parent crossed with every value: each employee, each payday."""
+    if p.get("cycle"):
+        return p["values"][ctx.row_index % len(p["values"])]
     return ctx.rng.choice(p["values"])
 
 
