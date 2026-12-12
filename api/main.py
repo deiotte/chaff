@@ -41,6 +41,7 @@ from . import auth
 from chaff import __version__, library
 from chaff.engine import (
     effective_row_count,
+    encode_flagged,
     encode_observers,
     encode_tables,
     encode_view,
@@ -278,6 +279,10 @@ def generate(spec: DatasetSpec):
     _enforce_row_limit(effective_row_count(spec))
     if spec.tables:
         return _generate_multitable_zip(spec)
+    if spec.flags:
+        # The data plus its answer key (ADR-0050): two files, so one zip —
+        # a single-file download would have to drop the key.
+        return _zip_response(spec, encode_flagged)
     if spec.entity and spec.entity.observers:
         # One file per observer plus the truth key — the same shape the CLI
         # writes, so a download and a `chaff generate` are interchangeable.

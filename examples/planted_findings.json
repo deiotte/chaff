@@ -1,0 +1,60 @@
+{
+  "name": "staff",
+  "description": "PRESET: A tiny find-the-planted-findings exercise. Three contractors share one delivery address and log in on Seoul office hours; one engineer's lake-house laptop is a decoy. Generating writes staff-answer-key.json beside the data (ADR-0050). Shows plants, flags, per-table formats, date_offset and timestamp_hours.",
+  "seed": 4242,
+  "rows": 120,
+  "columns": [
+    {"name": "emp_id", "generator": "pattern", "params": {"pattern": "E-####"}},
+    {"name": "name", "generator": "full_name"},
+    {"name": "home_address", "generator": "street_address"},
+    {"name": "hired", "generator": "date_between", "params": {"start": "2025-01-01", "end": "2025-12-31"}},
+    {"name": "cast", "generator": "choice", "params": {"values": ["noise"]}, "hidden": true}
+  ],
+  "plants": [
+    {"cells": {"emp_id": "E-9101", "hired": "2025-09-02", "cast": "ring"}, "tags": ["F1", "F2"]},
+    {"cells": {"emp_id": "E-9102", "hired": "2025-09-09", "cast": "ring"}, "tags": ["F1", "F2"]},
+    {"cells": {"emp_id": "E-9103", "hired": "2025-09-16", "cast": "ring"}, "tags": ["F1", "F2"]},
+    {"cells": {"emp_id": "E-9104", "hired": "2025-04-07", "cast": "decoy"}, "tags": ["D1"]}
+  ],
+  "tables": [
+    {
+      "name": "laptop_shipments",
+      "rows": 120,
+      "output": {"format": "ndjson"},
+      "columns": [
+        {"name": "emp_id", "generator": "fk", "params": {"table": "staff", "column": "emp_id", "where": {"cast": "noise"}}},
+        {"name": "ship_to", "generator": "parent", "params": {"via": "emp_id", "column": "home_address"}},
+        {"name": "shipped", "generator": "date_offset", "params": {"base": "emp_id.hired", "min": 1, "max": 4}}
+      ],
+      "plants": [
+        {"cells": {"emp_id": "E-9101", "ship_to": "77 Quiet Hollow Ln"}, "tags": ["F1"]},
+        {"cells": {"emp_id": "E-9102", "ship_to": "77 Quiet Hollow Ln"}, "tags": ["F1"]},
+        {"cells": {"emp_id": "E-9103", "ship_to": "77 Quiet Hollow Ln"}, "tags": ["F1"]},
+        {"cells": {"emp_id": "E-9104", "ship_to": "4 Lakeview Cabin Rd"}, "tags": ["D1"]}
+      ]
+    },
+    {
+      "name": "vpn_logins",
+      "rows": 1500,
+      "columns": [
+        {"name": "emp_id", "generator": "fk", "params": {"table": "staff", "column": "emp_id", "where": {"cast": "noise"}}},
+        {"name": "login_at", "generator": "timestamp_hours", "params": {"start": "2025-10-01", "end": "2025-12-31",
+          "hours": [0, 0, 0, 0, 0, 0, 1, 3, 8, 9, 9, 8, 6, 8, 9, 9, 8, 5, 2, 1, 1, 0, 0, 0],
+          "weekdays": [1, 1, 1, 1, 1, 0.1, 0.1]}},
+        {"name": "source_ip", "generator": "ipv4"}
+      ],
+      "plants": [
+        {"cells": {"emp_id": "E-9101", "login_at": "2025-10-06T20:14:09", "source_ip": "203.0.113.77"}, "tags": ["F2"]},
+        {"cells": {"emp_id": "E-9102", "login_at": "2025-10-06T21:02:51", "source_ip": "203.0.113.77"}, "tags": ["F2"]},
+        {"cells": {"emp_id": "E-9103", "login_at": "2025-10-07T01:40:30", "source_ip": "203.0.113.77"}, "tags": ["F2"]}
+      ]
+    }
+  ],
+  "flags": [
+    {"id": "F1", "title": "Three contractors' laptops shipped to one address none of them lives at", "points": 1, "tier": 1},
+    {"id": "F2", "title": "The same three log in overnight US time from one shared IP", "points": 2, "tier": 2},
+    {"id": "D1", "title": "An engineer's laptop went to a lake house (approved, innocent)", "kind": "decoy", "points": 1}
+  ],
+  "output": {"format": "csv"},
+  "sink": {"sink": "file", "options": {"path": "out/staff.csv"}}
+}

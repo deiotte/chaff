@@ -34,7 +34,7 @@ from .sinks import (
     time_limited,
 )
 from .secrets import resolve_env
-from .spec import ColumnSpec, DatasetSpec, ObserverSpec
+from .spec import ColumnSpec, DatasetSpec, ObserverSpec, PlantSpec
 from .updaters import EntityContext, get_updater
 
 
@@ -46,7 +46,24 @@ def _seeded(spec: DatasetSpec) -> tuple[random.Random, Faker]:
     return rng, faker
 
 
-def _iter_table(rng, faker, columns, n_rows, tables=None) -> Iterator[dict[str, Any]]:
+def _plant_slots(seed: Any, table: str, n_generated: int,
+                 plants: list[PlantSpec]) -> dict[int, PlantSpec]:
+    """Where each planted row lands among the generated ones (ADR-0050).
+
+    Positions come from their own rng, keyed by seed and table name, so
+    placing plants never shifts the main stream's draws and a spec without
+    plants is byte-identical to before. Plants keep their declared order;
+    they are spread through the table rather than stacked at the top,
+    where the first `head` would give them away."""
+    if not plants:
+        return {}
+    total = n_generated + len(plants)
+    placer = random.Random(f"chaff-plants|{seed}|{table}")
+    positions = sorted(placer.sample(range(total), len(plants)))
+    return dict(zip(positions, plants))
+
+
+def _iter_table(rng, faker, columns, n_rows, tables=None, slots=None) -> Iterator[dict[str, Any]]:
     """Yield one generated row at a time from a shared rng/faker.
 
     `n_rows` may be an int or `math.inf` (unbounded streaming, ADR-0016).
@@ -54,7 +71,10 @@ def _iter_table(rng, faker, columns, n_rows, tables=None) -> Iterator[dict[str, 
     whatever `n_rows` is, so any prefix of the sequence is deterministic —
     this is the one generation path behind both the eager list builders and
     the lazy streaming iterators, so they can never drift apart. `tables`
-    (already generated parents) is threaded to fk generators; None single-table."""
+    (already generated parents) is threaded to fk generators; None single-table.
+    `slots` maps a row index to the plant that fills it (ADR-0050): a planted
+    cell is taken as written, and a generator with a `pin` hook (fk) is told
+    about it so later columns can still read through it."""
     resolved = [(col, get_generator(col.generator)) for col in columns]
     memo: dict[Any, Any] = {}  # per-table, outlives a row: filtered-fk indexes (ADR-0043)
     i = 0
@@ -66,9 +86,16 @@ def _iter_table(rng, faker, columns, n_rows, tables=None) -> Iterator[dict[str, 
         cache: dict[str, Any] = {}
         ctx = GenContext(rng=rng, faker=faker, row_index=i, tables=tables,
                          row=row, cache=cache, memo=memo)
+        plant = slots.get(i) if slots else None
         for col, fn in resolved:
             ctx.column = col.name
-            if col.null_rate > 0 and rng.random() < col.null_rate:
+            if plant is not None and col.name in plant.cells:
+                value = plant.cells[col.name]
+                pin = getattr(fn, "pin", None)
+                if pin is not None:
+                    pin(ctx, col.params, value)
+                row[col.name] = value
+            elif col.null_rate > 0 and rng.random() < col.null_rate:
                 row[col.name] = None
             else:
                 row[col.name] = fn(ctx, col.params)
@@ -76,9 +103,9 @@ def _iter_table(rng, faker, columns, n_rows, tables=None) -> Iterator[dict[str, 
         i += 1
 
 
-def _generate_table(rng, faker, columns, n_rows, tables=None) -> list[dict[str, Any]]:
+def _generate_table(rng, faker, columns, n_rows, tables=None, slots=None) -> list[dict[str, Any]]:
     """Eager list form of `_iter_table` (multi-table + fixed-count paths)."""
-    return list(_iter_table(rng, faker, columns, n_rows, tables))
+    return list(_iter_table(rng, faker, columns, n_rows, tables, slots))
 
 
 def _hidden(columns) -> set[str]:
@@ -98,7 +125,9 @@ def _strip(rows, hidden: set[str]):
 def generate_rows(spec: DatasetSpec) -> list[dict[str, Any]]:
     """Generate all rows for the (primary) table. Deterministic under seed."""
     rng, faker = _seeded(spec)
-    return list(_strip(_generate_table(rng, faker, spec.columns, spec.rows), _hidden(spec.columns)))
+    slots = _plant_slots(spec.seed, spec.name, spec.rows, spec.plants)
+    rows = _generate_table(rng, faker, spec.columns, spec.rows + len(spec.plants), slots=slots)
+    return list(_strip(rows, _hidden(spec.columns)))
 
 
 def iter_rows(spec: DatasetSpec, *, limit: float | int | None = None) -> Iterator[dict[str, Any]]:
@@ -109,8 +138,9 @@ def iter_rows(spec: DatasetSpec, *, limit: float | int | None = None) -> Iterato
     identical whatever `limit` is, so `list(iter_rows(spec)) == generate_rows(spec)`
     byte-for-byte and any prefix is a deterministic prefix (INV-3)."""
     rng, faker = _seeded(spec)
-    n = spec.rows if limit is None else limit
-    yield from _strip(_iter_table(rng, faker, spec.columns, n), _hidden(spec.columns))
+    slots = _plant_slots(spec.seed, spec.name, spec.rows, spec.plants)
+    n = spec.rows + len(spec.plants) if limit is None else limit
+    yield from _strip(_iter_table(rng, faker, spec.columns, n, slots=slots), _hidden(spec.columns))
 
 
 # ── Multi-table (ADR-0008) ───────────────────────────────────────────
@@ -171,11 +201,79 @@ def generate_tables(spec: DatasetSpec) -> dict[str, list[dict[str, Any]]]:
     all_tables = _all_tables(spec)
     cols_by = {name: cols for name, cols, _ in all_tables}
     rows_by = {name: n for name, _, n in all_tables}
+    plants_by = _plants_by_table(spec)
     result: dict[str, list[dict[str, Any]]] = {}
     for name in _topo_order(all_tables):
-        result[name] = _generate_table(rng, faker, cols_by[name], rows_by[name], tables=result)
+        plants = plants_by.get(name, [])
+        slots = _plant_slots(spec.seed, name, rows_by[name], plants)
+        result[name] = _generate_table(rng, faker, cols_by[name], rows_by[name] + len(plants),
+                                       tables=result, slots=slots)
     # Children have read their parents' hidden cells by now; drop them.
     return {name: list(_strip(rows, _hidden(cols_by[name]))) for name, rows in result.items()}
+
+
+def _plants_by_table(spec: DatasetSpec) -> dict[str, list[PlantSpec]]:
+    out = {spec.name: list(spec.plants)}
+    for t in spec.tables or []:
+        out[t.name] = list(t.plants)
+    return out
+
+
+# ── Answer key for planted findings (ADR-0050) ───────────────────────
+
+def answer_key(spec: DatasetSpec, tables: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
+    """Every flag and decoy with the rows that prove it, as generated.
+
+    `tables` is what the engine handed out ({table: rows}, hidden columns
+    already gone), so evidence shows exactly the cells a player can see —
+    including the ones the plant left to the generators. Each piece of
+    evidence names its table and 0-based row position in that table's file.
+    Positions are recomputed, not remembered: `_plant_slots` is a pure
+    function of the spec, so the key can't drift from the data."""
+    evidence: dict[str, list[dict[str, Any]]] = {f.id: [] for f in spec.flags}
+    plants_by = _plants_by_table(spec)
+    rows_by = {spec.name: spec.rows, **{t.name: t.rows for t in spec.tables or []}}
+    for tname, plants in plants_by.items():
+        for pos, plant in _plant_slots(spec.seed, tname, rows_by[tname], plants).items():
+            for tag in plant.tags:
+                evidence[tag].append({"table": tname, "row": pos, "cells": tables[tname][pos]})
+    flags = []
+    for f in spec.flags:
+        flags.append({**f.model_dump(exclude_none=True), "evidence": evidence[f.id]})
+    scored = [f for f in spec.flags if f.kind == "flag"]
+    return {
+        "dataset": spec.name,
+        "seed": spec.seed,
+        "flags_total": len(scored),
+        "points_total": sum(f.points for f in scored),
+        "decoys_total": len(spec.flags) - len(scored),
+        "flags": flags,
+    }
+
+
+def _answer_key_bytes(spec: DatasetSpec, tables: dict[str, list[dict[str, Any]]]) -> bytes:
+    # default=str: a generator may hand back a date or Decimal; the key must
+    # still serialize, and the same value always prints the same way.
+    return (json.dumps(answer_key(spec, tables), indent=2, default=str) + "\n").encode("utf-8")
+
+
+def answer_key_member(spec: DatasetSpec) -> str:
+    """Filename of the answer key written beside a flagged spec's data."""
+    return _safe_member_name(f"{spec.name}-answer-key.json", "")
+
+
+def encode_flagged(spec: DatasetSpec) -> list[tuple[str, str, bytes]]:
+    """A single-table spec with flags: its file plus the answer key, delivery-free.
+
+    Same shape as `encode_tables`, so the API can zip it the same way: one
+    download holding the data and, beside it, the key."""
+    rows = generate_rows(spec)
+    ext = get_extension(spec.output.format)
+    payload = get_encoder(spec.output.format)(encode_view(spec), rows)
+    return [
+        (spec.name, _safe_member_name(spec.name, ext), payload),
+        ("answer-key", answer_key_member(spec), _answer_key_bytes(spec, {spec.name: rows})),
+    ]
 
 
 # ── Stateful entities (ADR-0009) ─────────────────────────────────────
@@ -292,8 +390,9 @@ def effective_row_count(spec: DatasetSpec) -> int:
         # request that produces double what it measured.
         return spec.entity.count * spec.entity.ticks * max(len(spec.entity.observers), 1)
     if spec.tables:
-        return spec.rows + sum(t.rows for t in spec.tables)
-    return spec.rows
+        return (spec.rows + len(spec.plants)
+                + sum(t.rows + len(t.plants) for t in spec.tables))
+    return spec.rows + len(spec.plants)
 
 
 def resolve_stream_limit(max_records: int | None, duration: float | None) -> float | int | None:
@@ -364,6 +463,14 @@ def run(spec: DatasetSpec) -> str:
         return _run_observers(spec)
 
     sink_id = spec.sink.sink
+
+    if spec.flags and is_stream_sink(sink_id):
+        raise ValueError(
+            "a spec with flags writes an answer key beside its data; a streaming "
+            "sink delivers one feed and would lose it. Use the file sink.")
+
+    if spec.flags:
+        return _run_flagged(spec)
 
     if is_stream_sink(sink_id):
         # Lazy path (ADR-0016): records are generated one at a time as the
@@ -731,22 +838,31 @@ def _truth_positions(spec: DatasetSpec) -> dict[str, list[list[float]]]:
     return tracks
 
 
-def table_views(spec: DatasetSpec) -> Iterator[tuple[str, DatasetSpec, list[dict[str, Any]]]]:
+def table_views(spec: DatasetSpec, tables: dict[str, list[dict[str, Any]]] | None = None,
+                ) -> Iterator[tuple[str, DatasetSpec, list[dict[str, Any]]]]:
     """Yield `(table_name, single-table view, rows)` for a multi-table spec.
 
     Each view is an ordinary single-table `DatasetSpec` (its own name and
     columns, `tables` cleared), so every encoder and sink downstream sees
     exactly what it would see for a plain spec — no encoder knows multi-table
     exists (INV-2). Generation happens once, in dependency order, so FK
-    integrity holds across the views.
+    integrity holds across the views. Pass `tables` to reuse a generation
+    (the answer key reads the same rows the files were made from).
     """
-    tables = generate_tables(spec)
+    if tables is None:
+        tables = generate_tables(spec)
     cols_by = {spec.name: spec.columns, **{t.name: t.columns for t in spec.tables or []}}
+    # A table may name its own format (ADR-0050); the view carries it, so
+    # every encoder and sink still sees one ordinary single-table spec.
+    out_by = {t.name: t.output for t in spec.tables or [] if t.output is not None}
     for tname, rows in tables.items():
         view = spec.model_copy(update={
             "name": tname,
             "columns": [c for c in cols_by[tname] if not c.hidden],  # ADR-0044
             "tables": None,
+            "plants": [],
+            "flags": [],
+            "output": out_by.get(tname, spec.output),
         })
         yield tname, view, rows
 
@@ -774,12 +890,15 @@ def encode_tables(spec: DatasetSpec) -> list[tuple[str, str, bytes]]:
     a pure function of the spec (INV-2). Shares `table_views` with the sink
     path, so a downloaded zip and a CLI-written directory hold the same bytes.
     """
-    ext = get_extension(spec.output.format)
-    encoder = get_encoder(spec.output.format)
-    return [
-        (tname, _safe_member_name(tname, ext), encoder(view, rows))
-        for tname, view, rows in table_views(spec)
+    tables = generate_tables(spec)
+    out = [
+        (tname, _safe_member_name(tname, get_extension(view.output.format)),
+         get_encoder(view.output.format)(view, rows))
+        for tname, view, rows in table_views(spec, tables)
     ]
+    if spec.flags:
+        out.append(("answer-key", answer_key_member(spec), _answer_key_bytes(spec, tables)))
+    return out
 
 
 def encode_observers(spec: DatasetSpec) -> list[tuple[str, str, bytes]]:
@@ -815,8 +934,6 @@ def _run_multi(spec: DatasetSpec) -> str:
             "sinks (http/kafka/tcp/udp) don't support multi-table yet"
         )
 
-    ext = get_extension(spec.output.format)
-    encoder = get_encoder(spec.output.format)
     sink = get_sink(spec.sink.sink)
 
     base = spec.sink.options.get("path")
@@ -824,8 +941,9 @@ def _run_multi(spec: DatasetSpec) -> str:
 
     receipts = []
     base_resolved = base_dir.resolve()
-    for tname, view, rows in table_views(spec):
-        target = (base_dir / _safe_member_name(tname, ext))
+    tables = generate_tables(spec)
+    for tname, view, rows in table_views(spec, tables):
+        target = (base_dir / _safe_member_name(tname, get_extension(view.output.format)))
         # The written path must stay under the directory the user asked for,
         # even if a name slips past validation (symlinks, future callers).
         if base_resolved not in target.resolve().parents:
@@ -836,10 +954,37 @@ def _run_multi(spec: DatasetSpec) -> str:
                 "options": {**spec.sink.options, "path": str(target)}
             }),
         })
-        payload = encoder(view, rows)
+        payload = get_encoder(view.output.format)(view, rows)
         receipts.append(sink(view, payload))
 
+    if spec.flags:
+        receipts.append(_deliver_key(spec, sink, base_dir, _answer_key_bytes(spec, tables)))
+
     return _egg(spec, "\n".join(receipts))
+
+
+def _deliver_key(spec: DatasetSpec, sink, base_dir: Path, key: bytes) -> str:
+    """Hand the answer key to the sink as its own file beside the data.
+
+    Never inside a data file: a player handed the key has been handed the
+    answers (same rule as the scene truth, ADR-0033)."""
+    target = base_dir / answer_key_member(spec)
+    if base_dir.resolve() not in target.resolve().parents:
+        raise ValueError(f"answer key would write outside {base_dir} — refusing")
+    view = spec.model_copy(update={"sink": spec.sink.model_copy(update={
+        "options": {**spec.sink.options, "path": str(target)}})})
+    return sink(view, key) + " (answer key: keep it away from players)"
+
+
+def _run_flagged(spec: DatasetSpec) -> str:
+    """Single-table spec with flags: the data file, then the answer key beside it."""
+    sink = get_sink(spec.sink.sink)
+    rows = generate_rows(spec)
+    receipt = sink(spec, get_encoder(spec.output.format)(encode_view(spec), rows))
+    base = spec.sink.options.get("path")
+    base_dir = Path(base).parent if base else Path(".")
+    key = _deliver_key(spec, sink, base_dir, _answer_key_bytes(spec, {spec.name: rows}))
+    return _egg(spec, receipt + "\n" + key)
 
 
 def _run_observers(spec: DatasetSpec) -> str:
