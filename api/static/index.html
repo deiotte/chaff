@@ -599,7 +599,7 @@ let advanced = { entity: null, tables: null };
 // (CoT timing, VMTI frame geometry, SQL dialect). Carried back out the same
 // way. The sink is deliberately not: a preset's sink is a CLI file path, the
 // batch tab delivers by download, and the Stream tab builds its own.
-let loaded = { description: null, output: null };
+let loaded = { description: null, output: null, plants: null, flags: null };
 
 function loadSpecIntoForm(spec) {
   $('name').value = spec.name || 'dataset';
@@ -609,7 +609,8 @@ function loadSpecIntoForm(spec) {
   $('cols').innerHTML = '';
   (spec.columns || []).forEach(c => addColumn(c.name, c.generator, c.params, c.null_rate, $('cols'), c.hidden));
   advanced = { entity: spec.entity || null, tables: spec.tables || null };
-  loaded = { description: spec.description ?? null, output: spec.output || null };
+  loaded = { description: spec.description ?? null, output: spec.output || null,
+             plants: spec.plants || null, flags: spec.flags || null };
   renderAdvancedUI();
   // A spec saved before ADR-0027 can still hold a credential on disk. It is
   // stripped on the way out, so say so — otherwise the sink just fails later
@@ -779,6 +780,13 @@ function syncAdvancedFromEditors(validate = false) {
     else delete advanced.entity.id_pattern;
   }
   const cards = [...$('tablesEditor').querySelectorAll('.tbl')];
+  // Fields the table cards don't edit (planted rows, a per-table format —
+  // ADR-0050) ride along by table name, so editing a table never drops them.
+  const unseen = {};
+  (advanced.tables || []).forEach(t => {
+    const { name, rows, columns, ...rest } = t;
+    if (Object.keys(rest).length) unseen[name] = rest;
+  });
   advanced.tables = cards.length ? cards.map((c, i) => {
     const name = c.querySelector('.t-name').value.trim();
     const columns = buildColumns(c.querySelector('.t-cols'));
@@ -789,7 +797,7 @@ function syncAdvancedFromEditors(validate = false) {
       if (!name) throw new Error(`Related table #${i + 1} needs a name.`);
       if (!columns.length) throw new Error(`Related table "${name}" needs at least one column.`);
     }
-    return { name, rows: parseInt(c.querySelector('.t-rows').value, 10) || 1, columns };
+    return { ...(unseen[name] || {}), name, rows: parseInt(c.querySelector('.t-rows').value, 10) || 1, columns };
   }) : null;
 }
 
@@ -852,6 +860,10 @@ function baseSpec(format) {
   };
   if (seedRaw !== '') spec.seed = parseInt(seedRaw, 10);
   if (loaded.description) spec.description = loaded.description;
+  // Planted rows and the flags they prove (ADR-0050) have no editor here;
+  // carry them as loaded so an exercise survives a trip through the page.
+  if (loaded.plants && loaded.plants.length) spec.plants = loaded.plants;
+  if (loaded.flags && loaded.flags.length) spec.flags = loaded.flags;
   // Options belong to the format they were written for: CoT timing means
   // nothing to CSV, so a changed format starts clean.
   const opts = loaded.output && loaded.output.format === format && loaded.output.options;

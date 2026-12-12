@@ -25,7 +25,8 @@ def test_examples_are_json_object_shaped():
 _NEEDS_MULTITABLE = {"fk", "parent"}
 # Generators that re-render an earlier column get that column first, named
 # the way their published example expects.
-_NEEDS_SOURCE = {"dirty": ("name", "full_name"), "legacy_date": ("opened", "date_between")}
+_NEEDS_SOURCE = {"dirty": ("name", "full_name"), "legacy_date": ("opened", "date_between"),
+                 "date_offset": ("hired", "date_between")}
 
 
 def test_every_example_actually_generates():

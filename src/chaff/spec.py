@@ -14,7 +14,7 @@ Design rules (see docs/adr/0001, 0002, 0003):
 from __future__ import annotations
 
 import re
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -102,6 +102,43 @@ class SinkSpec(BaseModel):
     options: dict[str, Any] = Field(default_factory=dict, description="Sink-specific options (path, url, topic, rate...).")
 
 
+class PlantSpec(BaseModel):
+    """One hand-written row placed among the generated ones (ADR-0050).
+
+    Generated rows are a haystack; a plant is a needle someone put there on
+    purpose — the laptop shipped to the wrong house, the account four people
+    are paid into. `cells` fixes the values that make the row a finding;
+    every column it doesn't name is generated as usual, so a planted row
+    looks like its neighbours everywhere except where it matters.
+
+    `tags` name the `flags` this row is evidence for. The answer key lists
+    every tagged row under its flag, so the finding is decided before the
+    data exists instead of discovered in it afterwards.
+    """
+
+    cells: dict[str, Any] = Field(..., min_length=1, description=(
+        "Literal values for this row, by column name. Unnamed columns are generated."))
+    tags: list[str] = Field(default_factory=list, description=(
+        "Ids of the `flags` this row is evidence for (answer key)."))
+
+
+class FlagSpec(BaseModel):
+    """One planted finding — or one decoy — in an analytical exercise (ADR-0050).
+
+    A flag is what a player is scored for finding. A decoy is a pattern that
+    looks like a finding and isn't; naming it is a false accusation. Both are
+    proved by the planted rows tagged with their id, and both go into the
+    answer key written beside the data, never into it.
+    """
+
+    id: str = Field(..., min_length=1, description="Short id plants tag, e.g. 'F1' or 'D3'.")
+    title: str = Field(..., min_length=1, description="One line: what the finding is.")
+    kind: Literal["flag", "decoy"] = Field("flag", description="'flag' scores; 'decoy' costs.")
+    points: float = Field(1.0, ge=0, description="Points for finding it (or lost for accusing a decoy).")
+    tier: Optional[int] = Field(None, ge=1, description="Difficulty tier, if the exercise uses tiers.")
+    description: Optional[str] = Field(None, description="How the finding hides and what proves it.")
+
+
 class TableSpec(BaseModel):
     """One additional related table in a multi-table spec (Phase 3, ADR-0008).
 
@@ -114,6 +151,12 @@ class TableSpec(BaseModel):
     name: str = Field(..., min_length=1, description="Table name; used for its filename and SQL table name.")
     rows: int = Field(..., ge=1, le=10_000_000, description="Record count for this table.")
     columns: list[ColumnSpec] = Field(..., min_length=1)
+    plants: list[PlantSpec] = Field(default_factory=list, description=(
+        "Hand-written rows mixed in among the generated ones (ADR-0050)."))
+    output: Optional[OutputSpec] = Field(None, description=(
+        "Encode this table as this format instead of the spec's `output` (ADR-0050). "
+        "Different source systems hand over different files: HR as Excel, VPN logs as "
+        "NDJSON, a carrier's manifest as XML."))
 
     @field_validator("name")
     @classmethod
@@ -275,6 +318,13 @@ class DatasetSpec(BaseModel):
     # update loops (tracks, lifecycles, sensors). Absent => unchanged.
     entity: Optional[EntitySpec] = Field(None, description="Stateful entity config (ADR-0009).")
 
+    # Planted rows and the findings they prove (ADR-0050). Empty => the
+    # spec generates exactly what it did before, byte for byte.
+    plants: list[PlantSpec] = Field(default_factory=list, description=(
+        "Hand-written rows mixed in among the primary table's generated ones (ADR-0050)."))
+    flags: list[FlagSpec] = Field(default_factory=list, description=(
+        "Findings (and decoys) proved by tagged plants; written to an answer key beside the data."))
+
     @field_validator("name")
     @classmethod
     def _name_is_a_safe_filename(cls, v: str) -> str:
@@ -433,8 +483,15 @@ class DatasetSpec(BaseModel):
                     if col not in names[fks[via]]:
                         raise ValueError(
                             f"{where} column '{c.name}': table '{fks[via]}' has no column {col!r}")
-                if c.generator in ("date_between", "timestamp_between"):
-                    for key in ("after", "before"):
+                if c.generator == "date_offset" and p.get("base") is None:
+                    raise ValueError(
+                        f"{where} column '{c.name}': date_offset needs 'base' naming the "
+                        "column it counts from")
+                if c.generator == "date_offset" and float(p.get("min", 0)) > float(p.get("max", 0)):
+                    raise ValueError(f"{where} column '{c.name}': date_offset 'min' is above 'max'")
+                if c.generator in ("date_between", "timestamp_between", "timestamp_hours",
+                                   "date_offset"):
+                    for key in ("after", "before", "base"):
                         ref = p.get(key)
                         if ref is None or ref in declared:
                             continue
@@ -459,6 +516,41 @@ class DatasetSpec(BaseModel):
                 if c.generator == "fk":
                     fks[c.name] = p.get("table")
                 declared.add(c.name)
+        return self
+
+
+    @model_validator(mode="after")
+    def _validate_plants_and_flags(self) -> "DatasetSpec":
+        """Fail at load on a plant that can't land or a flag nothing proves
+        (ADR-0050): a cell naming a column the table doesn't have, a tag
+        naming no flag, a flag no plant is tagged with (unscoreable), a
+        duplicate flag id, or plants on an entity spec (no fixed rows)."""
+        tables = [(self.name, "dataset", self.columns, self.plants)]
+        for t in self.tables or []:
+            tables.append((t.name, f"table '{t.name}'", t.columns, t.plants))
+        if self.entity and self.plants:
+            raise ValueError("plants need fixed rows; an entity spec's rows are ticks, not rows")
+        ids = [f.id for f in self.flags]
+        dupes = {i for i in ids if ids.count(i) > 1}
+        if dupes:
+            raise ValueError(f"duplicate flag ids: {sorted(dupes)}")
+        tagged: set[str] = set()
+        for _, where, cols, plants in tables:
+            known = {c.name for c in cols}
+            for n, plant in enumerate(plants, 1):
+                unknown = set(plant.cells) - known
+                if unknown:
+                    raise ValueError(
+                        f"{where} plant #{n} sets {sorted(unknown)}, which the table has no column for")
+                missing = set(plant.tags) - set(ids)
+                if missing:
+                    raise ValueError(
+                        f"{where} plant #{n} is tagged {sorted(missing)}, but no flag has that id")
+                tagged.update(plant.tags)
+        unproved = [i for i in ids if i not in tagged]
+        if unproved:
+            raise ValueError(
+                f"flags {unproved} have no planted row tagged with them, so nothing could prove them")
         return self
 
 

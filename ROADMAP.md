@@ -642,6 +642,17 @@ Tracking epic: #92. Redaction test documents are out of scope; they live in
       near-white: a grey-blue page under off-white cards, with a border and a
       shadow, in both palettes.
 
+## Analytical exercises
+- [x] **Planted findings and an answer key (ADR-0050).** `plants` put
+      hand-written rows at seeded positions among the generated ones; `flags`
+      name what they prove (and decoys); generation writes
+      `<name>-answer-key.json` beside the data. `date_offset` (real-calendar
+      "N days/hours after") and `timestamp_hours` (hour/weekday-weighted) tell
+      the story; `TableSpec.output` lets each table arrive in its own format.
+      Example: `examples/planted_findings.json`. First user: the Operation
+      Quiet Desk exercise (its own repo).
+- [ ] **UI editors for plants and flags.** Carried, not editable, today.
+
 ## Non-goals (permanent)
 - AI/ML training data production (INV-5)
 - Data anonymization / production-data masking (that's Tonic's lane; chaff

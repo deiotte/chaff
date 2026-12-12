@@ -13,7 +13,7 @@ import math
 import string
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 from faker import Faker
 
@@ -77,7 +77,8 @@ _GROUP_ORDER: list[tuple[str, list[str]]] = [
                                  "money", "lognormal", "exponential", "poisson",
                                  "power_law"]),
     ("Categories & dates", ["choice", "choice_weighted", "bool_rate",
-                            "date_between", "timestamp_between"]),
+                            "date_between", "timestamp_between", "timestamp_hours",
+                            "date_offset"]),
     ("Text", ["lorem_sentence", "lorem_paragraph", "slug"]),
     ("Web & network", ["ipv4", "ipv6", "mac_address", "domain", "url",
                        "user_agent", "http_method", "http_status", "port"]),
@@ -302,6 +303,28 @@ def fk(ctx: GenContext, p: dict) -> Any:
     return chosen[column]
 
 
+def _fk_pin(ctx: GenContext, p: dict, value: Any) -> None:
+    """A planted row wrote this fk's value by hand (ADR-0050). Find the parent
+    it names and remember it, exactly as a drawn fk would, so `parent` columns
+    and "fk.column" date bounds still read through a planted row. A value that
+    names no parent is refused: a planted child pointing nowhere is a broken
+    finding, and a player would chase it. Costs no entropy."""
+    if value is None:
+        chosen = None
+    else:
+        rows = (ctx.tables or {}).get(p["table"]) or []
+        chosen = next((r for r in rows if r.get(p["column"]) == value), None)
+        if chosen is None:
+            raise ValueError(
+                f"planted value {value!r} for fk column '{ctx.column}' matches no "
+                f"'{p['column']}' in table '{p['table']}'")
+    if ctx.cache is not None and ctx.column is not None:
+        ctx.cache[ctx.column] = chosen
+
+
+fk.pin = _fk_pin  # type: ignore[attr-defined]
+
+
 def _filtered_parents(ctx: GenContext, table: str, rows: list, where: dict, match: dict) -> list:
     """Parents passing `where` and `match`, in table order (so rng.choice
     stays deterministic). Rows are bucketed once per (table, filter) in
@@ -524,6 +547,98 @@ def timestamp_between(ctx: GenContext, p: dict) -> str:
     start, end = _bounded(ctx, p, start, end)
     secs = int((end - start).total_seconds())
     return (start + timedelta(seconds=ctx.rng.randint(0, max(secs, 0)))).isoformat()
+
+
+_OFFSET_UNITS = {"days": 86400, "hours": 3600, "minutes": 60, "seconds": 1}
+
+
+def _is_date_only(value: str) -> bool:
+    return len(value) == 10 and "T" not in value and " " not in value
+
+
+@generator("date_offset", example={"base": "hired", "min": 0, "max": 3, "unit": "days"})
+def date_offset(ctx: GenContext, p: dict) -> Optional[str]:
+    """A date or timestamp a bounded random distance from another cell.
+
+    params: base (an earlier column, or "<fk column>.<parent column>"),
+    min / max (inclusive, in `unit`; negative means before), unit (days,
+    hours, minutes or seconds; default days). "Laptop shipped 0-3 days after
+    hire", "session ended 20-240 minutes after it started".
+
+    A date-only base moved in days stays a date; anything finer becomes a
+    timestamp. Day offsets are whole days, so a timestamp keeps its time of
+    day. A null base gives null. Real calendar arithmetic — no 28-day months.
+    """
+    base = _cell(ctx, p.get("base"))
+    if base is None:
+        return None
+    unit = p.get("unit", "days")
+    if unit not in _OFFSET_UNITS:
+        raise ValueError(f"date_offset unit must be one of {sorted(_OFFSET_UNITS)}, not {unit!r}")
+    text = str(base)
+    start = _parse_dt(text)
+    lo, hi = float(p.get("min", 0)), float(p.get("max", 0))
+    if unit == "days":
+        moved = start + timedelta(days=ctx.rng.randint(int(lo), int(hi)))
+        return moved.date().isoformat() if _is_date_only(text) else moved.isoformat()
+    scale = _OFFSET_UNITS[unit]
+    moved = start + timedelta(seconds=ctx.rng.randint(int(lo * scale), int(hi * scale)))
+    return moved.isoformat()
+
+
+def _day_weights(start: datetime, end: datetime, weekdays: Optional[list]) -> tuple[list, list]:
+    """Candidate days in [start, end] and their cumulative weights."""
+    first, last = start.date(), end.date()
+    days, cum, total = [], [], 0.0
+    for n in range((last - first).days + 1):
+        day = first + timedelta(days=n)
+        w = float(weekdays[day.weekday()]) if weekdays else 1.0
+        if w > 0:
+            total += w
+            days.append(day)
+            cum.append(total)
+    return days, cum
+
+
+@generator(
+    "timestamp_hours",
+    example={"start": "2025-07-01", "end": "2026-08-31",
+             "hours": [0, 0, 0, 0, 0, 0, 1, 3, 8, 9, 9, 8, 6, 8, 9, 9, 8, 5, 2, 1, 1, 0, 0, 0],
+             "weekdays": [1, 1, 1, 1, 1, 0.1, 0.1]},
+)
+def timestamp_hours(ctx: GenContext, p: dict) -> str:
+    """A timestamp in [start, end] shaped by hour of day and day of week.
+
+    params: start, end; hours (24 relative weights, midnight first; default
+    even); weekdays (7 relative weights, Monday first; default even). Write
+    the weights in the clock the data is reported in: a team working Seoul
+    office hours shows up in a US Eastern log weighted 19:00-04:00. Optional
+    {"after": col} / {"before": col} bound it like `timestamp_between`.
+    """
+    start = _parse_dt(p.get("start", "2024-01-01T00:00:00"))
+    end = _parse_dt(p.get("end", "2026-01-01T00:00:00"))
+    if _is_date_only(str(p.get("end", ""))):
+        end = end + timedelta(days=1) - timedelta(seconds=1)  # a date end means its whole day
+    hours = p.get("hours")
+    if hours is not None and (len(hours) != 24 or not any(float(h) > 0 for h in hours)):
+        raise ValueError("timestamp_hours 'hours' needs 24 weights, at least one above zero")
+    weekdays = p.get("weekdays")
+    if weekdays is not None and (len(weekdays) != 7 or not any(float(w) > 0 for w in weekdays)):
+        raise ValueError("timestamp_hours 'weekdays' needs 7 weights (Monday first), at least one above zero")
+    lo, hi = _bounded(ctx, p, start, end)
+    if (lo, hi) == (start, end) and ctx.memo is not None:
+        key = ("timestamp_hours", ctx.column)
+        if key not in ctx.memo:
+            ctx.memo[key] = _day_weights(start, end, weekdays)
+        days, cum = ctx.memo[key]
+    else:
+        days, cum = _day_weights(lo, hi, weekdays)
+    if not days:
+        return lo.isoformat()  # a window with no allowed weekday collapses to its floor
+    day = ctx.rng.choices(days, cum_weights=cum, k=1)[0]
+    hour = ctx.rng.choices(range(24), weights=hours, k=1)[0] if hours else ctx.rng.randrange(24)
+    ts = datetime(day.year, day.month, day.day, hour) + timedelta(seconds=ctx.rng.randrange(3600))
+    return min(max(ts, lo), hi).isoformat()
 
 
 # ── Text ─────────────────────────────────────────────────────────────

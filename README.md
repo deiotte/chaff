@@ -144,6 +144,7 @@ the `v*` tag trigger, manual rebuilds, signing, and current version-label limits
 | TAK map input | [cot_tracks](examples/cot_tracks.json) | CoT XML position events; see the [TAK runbook](docs/TAK.md) |
 | Cross-sensor correlation | [correlated_multikind](examples/correlated_multikind.json) | One scene as CoT and VMTI, different local IDs, a separate truth file |
 | Plausible but wrong sensor reports | [displaced_parent](examples/displaced_parent.json), [mislabelled_units](examples/mislabelled_units.json), [skewed_clock](examples/skewed_clock.json) | Deliberate frame-centre, numeric-scale, and clock faults that require comparison with truth |
+| Find-the-findings exercise | [planted_findings](examples/planted_findings.json) | Hand-written rows planted among generated ones, flags and decoys, an answer key beside the data, a different format per table ([ADR-0050](docs/adr/0050-planted-findings-and-an-answer-key.md)) |
 | Plant sample/write feed | [cps_case_feed](examples/cps_case_feed.json) | Scheduled setpoints and defrost windows, a lagging temperature, and `cps-feed/1` JSON lines |
 
 `chaff registry` lists the installed generators, formats, sinks, and updaters;
